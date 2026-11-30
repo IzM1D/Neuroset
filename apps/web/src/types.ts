@@ -1,3 +1,5 @@
+import { codeCliBaseUrl, useLocalCodeCli } from './codeCli';
+
 export interface Settings {
   baseUrl: string;
   apiKey: string;
@@ -7,9 +9,9 @@ export interface Settings {
   temperature: string;
   maxTokens: string;
   stream: boolean;
+  debugMode: boolean;
   ultraEffort: boolean;
   theme: 'dark' | 'light';
-  debugMode: boolean;
   webEnabled: boolean;
   pythonEnabled: boolean;
   searchKey: string;
@@ -41,6 +43,7 @@ export interface ToolDefinition {
 export interface Source { title: string; url: string }
 export interface ImageArtifact { id: string; title: string; model: string; kind: 'image' | 'plot' }
 export interface FileAttachment { id: string; name: string; mediaType: string; sizeBytes: number }
+export interface CompletionRequestInfo { bytes: number; stream: boolean; files: number; images: number }
 export interface ToolStep {
   id: string;
   name: string;
@@ -57,9 +60,9 @@ export interface Message {
   content: string;
   reasoning?: string;
   error?: string;
+  diagnostics?: { elapsedMs: number; firstTokenMs?: number; retryErrors: string[]; requests?: CompletionRequestInfo[] };
   interrupted?: boolean;
   steps?: ToolStep[];
-  diagnostics?: { elapsedMs: number; firstTokenMs?: number; retryErrors: string[] };
   images?: ImageArtifact[];
   attachments?: FileAttachment[];
   protocol?: ApiMessage[];
@@ -75,15 +78,15 @@ export interface Chat {
 }
 
 export const defaultSettings: Settings = {
-  baseUrl: 'https://api.openai.com/v1',
+  baseUrl: useLocalCodeCli ? codeCliBaseUrl : 'https://api.openai.com/v1',
   apiKey: '',
   rememberKey: false,
-  model: '',
+  model: useLocalCodeCli ? 'gpt-6.2-sol' : '',
   systemPrompt: '',
   temperature: '',
-  debugMode: false,
   maxTokens: '',
-  stream: true,
+  stream: !useLocalCodeCli,
+  debugMode: false,
   ultraEffort: false,
   theme: 'dark',
   webEnabled: true,

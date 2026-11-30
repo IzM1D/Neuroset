@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import { Check, Eye, EyeOff, LoaderCircle, RefreshCw, SlidersHorizontal, X } from 'lucide-react';
 import { discoverModels, endpoint, friendlyError } from './api';
+import { codeCliBaseUrl, useLocalCodeCli } from './codeCli';
 import { isImageModel, selectImageModel } from './images';
 import type { Settings } from './types';
 
@@ -19,6 +20,7 @@ export default function SettingsDialog({ settings, onSave, onClose }: Props) {
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState('');
   const [modelStatus, setModelStatus] = useState('');
+  const usesServerKey = useLocalCodeCli && !draft.apiKey.trim() && draft.baseUrl.trim() === codeCliBaseUrl;
   const set = <K extends keyof Settings>(key: K, value: Settings[K]) => setDraft(previous => ({ ...previous, [key]: value }));
 
   useEffect(() => {
@@ -70,7 +72,7 @@ export default function SettingsDialog({ settings, onSave, onClose }: Props) {
           </span>
         </label>
         <label className="checkbox-row"><input type="checkbox" checked={draft.rememberKey} onChange={event => set('rememberKey', event.target.checked)} />Запомнить ключ в этом браузере</label>
-        <p className="field-hint key-hint">{draft.rememberKey ? 'Ключ хранится локально в браузере без шифрования.' : 'Ключ хранится только до закрытия вкладки.'} Запросы отправляются напрямую вашему API.</p>
+        <p className="field-hint key-hint">{usesServerKey ? 'Используется ключ локального сервера.' : draft.rememberKey ? 'Ключ хранится локально в браузере без шифрования.' : 'Ключ хранится только до закрытия вкладки.'}</p>
         <label className="field">Модель
           <div className="model-input"><input aria-label="Модель" list="available-models" required value={draft.model} onChange={event => set('model', event.target.value)} placeholder="Например, gpt-4.1-mini" spellCheck={false} />
             <button className="secondary-button" type="button" onClick={loadModels} disabled={loading}>{loading ? <LoaderCircle className="spin" size={16} /> : <RefreshCw size={16} />}<span>Загрузить</span></button>
@@ -104,9 +106,9 @@ export default function SettingsDialog({ settings, onSave, onClose }: Props) {
           <p className="field-hint">Пустые поля используют параметры провайдера.</p>
           <label className="checkbox-row"><input type="checkbox" checked={draft.stream} onChange={event => set('stream', event.target.checked)} />Показывать ответ по мере генерации</label>
         </details>
+        <label className="checkbox-row"><input type="checkbox" role="switch" checked={draft.debugMode} onChange={event => set('debugMode', event.target.checked)} />Режим отладки</label>
         <label className="theme-field">Оформление<select value={draft.theme} onChange={event => set('theme', event.target.value as Settings['theme'])}><option value="dark">Тёмное</option><option value="light">Светлое</option></select></label>
         {error && <p className="error-notice" role="alert">{error}</p>}
-        <label className="checkbox-row"><input type="checkbox" role="switch" checked={draft.debugMode} onChange={event => set('debugMode', event.target.checked)} />Режим отладки</label>
       </div>
       <div className="dialog-footer"><button type="button" className="secondary-button" onClick={onClose}>Отмена</button><button className="primary-button" type="submit">Сохранить настройки</button></div>
     </form>

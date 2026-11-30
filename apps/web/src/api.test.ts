@@ -53,6 +53,7 @@ describe('OpenAI-compatible API', () => {
     [Response.json({ error: { message: 'Invalid key' } }, { status: 401 }), 'Invalid key'],
     [Response.json({ error: { message: 'Quota exceeded' } }), 'Quota exceeded'],
     [new Response(stream('data: {"error":{"message":"Stream failure"}}\n\n'), { headers: { 'Content-Type': 'text/event-stream' } }), 'Stream failure'],
+    [new Response(stream('data: {"error":{"type":"upstream_error","message":"Upstream failure: rate_limit_exceeded"}}\n\n'), { headers: { 'Content-Type': 'text/event-stream' } }), 'ограничил запросы к модели'],
     [new Response(stream('data: {"choices":[{"delta":{"content":"Partial"}}]}\n\n'), { headers: { 'Content-Type': 'text/event-stream' } }), 'прервался'],
     [Response.json({ choices: [{ message: { content: '' } }] }), 'пустой ответ'],
   ])('surfaces provider errors and incomplete responses', async (response, message) => {

@@ -336,6 +336,8 @@ test('paste and drop attach images, drafts stay in their chat, and mobile contro
   expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
 });
 
+const pdfPrompt = { type: 'text', text: 'Прочитай вложения и кратко опиши их содержимое.' };
+
 test('files of any type keep their names and bytes across reload and automatic retry', async ({ page }) => {
   await configure(page);
   const files = [
@@ -355,9 +357,9 @@ test('files of any type keep their names and bytes across reload and automatic r
   let attempts = 0;
   await page.route('https://api.example.test/v1/chat/completions', route => {
     const user = route.request().postDataJSON().messages.find((message: { role: string }) => message.role === 'user');
-    expect(user.content).toEqual(files.map(file => ({
+    expect(user.content).toEqual([pdfPrompt, ...files.map(file => ({
       type: 'file', file: { filename: file.name, file_data: `data:${file.mimeType};base64,${file.buffer.toString('base64')}` },
-    })));
+    }))]);
     if (++attempts === 1) return route.fulfill({ status: 415, json: { error: { message: 'Unsupported archive format' } } });
     return route.fulfill({ json: { choices: [{ message: { content: 'Не могу открыть archive.zip.' }, finish_reason: 'stop' }] } });
   });
@@ -367,6 +369,179 @@ test('files of any type keep their names and bytes across reload and automatic r
   await page.reload();
   await expect(page.locator('.message-user a[download]')).toHaveCount(files.length);
   await expect(page.locator('.message-assistant')).toContainText('Не могу открыть archive.zip.');
+});
+
+function pdfWithObjects(objects: string[]): Buffer {
+  let document = '%PDF-1.4\n';
+  const offsets = objects.map((object, index) => {
+    const offset = document.length;
+    document += `${index + 1} 0 obj\n${object}\nendobj\n`;
+    return `${String(offset).padStart(10, '0')} 00000 n \n`;
+  });
+  const size = objects.length + 1;
+  return Buffer.from(`${document}xref\n0 ${size}\n0000000000 65535 f \n${offsets.join('')}trailer\n<< /Size ${size} /Root 1 0 R >>\nstartxref\n${document.length}\n%%EOF`);
+}
+
+function pdfStream(contents: string, attributes = ''): string {
+  return `<< /Length ${contents.length} ${attributes} >>\nstream\n${contents}endstream`;
+}
+
+const textPdf = pdfWithObjects([
+  '<< /Type /Catalog /Pages 2 0 R >>',
+  '<< /Type /Pages /Count 1 /Kids [3 0 R] >>',
+  '<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R >>',
+  '<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>',
+  pdfStream('BT /F1 12 Tf 10 100 Td (The document total is 42.) Tj ET\n'),
+]);
+
+for (const failure of ['network error', 'HTTP 413', 'quota pre-consumption', 'empty SSE'] as const) {
+  test(`retries a PDF with page images after ${failure}`, async ({ page }) => {
+    await configure(page, true);
+    await page.getByLabel('Загрузить файлы').setInputFiles({
+      name: 'report.pdf', mimeType: 'application/pdf', buffer: textPdf,
+    });
+    await expect(page.locator('.composer a[download="report.pdf"]')).toBeVisible();
+    await page.reload();
+
+    let attempts = 0;
+    await page.route('https://api.example.test/v1/chat/completions', route => {
+      const payload = route.request().postDataJSON();
+      const user = payload.messages.find((message: { role: string }) => message.role === 'user');
+      if (++attempts === 1) {
+        expect(user.content).toEqual([pdfPrompt, {
+          type: 'file', file: { filename: 'report.pdf', file_data: `data:application/pdf;base64,${textPdf.toString('base64')}` },
+        }]);
+        if (failure === 'network error') return route.abort('connectionreset');
+        if (failure === 'quota pre-consumption') {
+          return route.fulfill({ status: 403, json: { error: { message: 'Not enough quota to pre-consume for this request' } } });
+        }
+        if (failure === 'empty SSE') {
+          expect(payload.stream).toBe(true);
+          return route.fulfill({ contentType: 'text/event-stream', body: 'data: {"choices":[{"delta":{"role":"assistant"},"finish_reason":"stop"}]}\n\n' });
+        }
+        return route.fulfill({ status: 413, body: 'Payload Too Large' });
+      }
+      if (attempts === 2) {
+        if (failure === 'empty SSE') expect(payload.stream).toBe(false);
+        expect(user.content).toEqual([
+          pdfPrompt,
+          { type: 'text', text: 'PDF «report.pdf», страница 1 из 1' },
+          { type: 'image_url', image_url: { url: expect.stringMatching(/^data:image\/jpeg;base64,/) } },
+        ]);
+        if (failure === 'HTTP 413') {
+          return route.fulfill({ status: 400, json: { error: { message: 'This model does not support image_url' } } });
+        }
+      } else {
+        expect(user.content).toEqual([pdfPrompt, { type: 'text', text: 'Текст PDF «report.pdf». Изображения страниц недоступны.\n\nСтраница 1\nThe document total is 42.' }]);
+      }
+      return route.fulfill({ json: { choices: [{ message: { content: 'Итого 42.' }, finish_reason: 'stop' }] } });
+    });
+    await page.getByRole('button', { name: 'Отправить сообщение' }).click();
+    await expect(page.locator('.message-assistant .markdown')).toHaveText('Итого 42.');
+    await expect(page.locator('.message-user a[download="report.pdf"]')).toBeVisible();
+    const expectedAttempts = failure === 'HTTP 413' ? 3 : 2;
+    await expect(page.getByText(`Ошибки перед повтором (${expectedAttempts - 1})`)).toBeVisible();
+    expect(attempts).toBe(expectedAttempts);
+  });
+}
+
+test('stops waiting on a PDF stream with only heartbeats and retries with images', async ({ page }) => {
+  await page.clock.install();
+  await page.addInitScript(() => {
+    const originalFetch = window.fetch.bind(window);
+    let intercepted = false;
+    window.fetch = async (input, init) => {
+      if (intercepted || input !== 'https://api.example.test/v1/chat/completions') return originalFetch(input, init);
+      intercepted = true;
+      const stream = new ReadableStream<Uint8Array>({ start(controller) {
+        const heartbeat = () => controller.enqueue(new TextEncoder().encode(': heartbeat\n\n'));
+        heartbeat();
+        const interval = setInterval(heartbeat, 5_000);
+        init?.signal?.addEventListener('abort', () => {
+          clearInterval(interval);
+          controller.error(init.signal?.reason);
+        }, { once: true });
+      } });
+      return new Response(stream, { headers: { 'Content-Type': 'text/event-stream' } });
+    };
+  });
+  await configure(page, true);
+  await page.getByLabel('Загрузить файлы').setInputFiles({ name: 'report.pdf', mimeType: 'application/pdf', buffer: textPdf });
+  await expect(page.locator('.composer a[download="report.pdf"]')).toBeVisible();
+  await page.route('https://api.example.test/v1/chat/completions', route => {
+    const payload = route.request().postDataJSON();
+    expect(payload.stream).toBe(false);
+    expect(payload.messages.find((message: { role: string }) => message.role === 'user').content).toEqual([
+      pdfPrompt,
+      { type: 'text', text: 'PDF «report.pdf», страница 1 из 1' },
+      { type: 'image_url', image_url: { url: expect.stringMatching(/^data:image\/jpeg;base64,/) } },
+    ]);
+    return route.fulfill({ json: { choices: [{ message: { content: 'Итого 42.' }, finish_reason: 'stop' }] } });
+  });
+  await page.getByRole('button', { name: 'Отправить сообщение' }).click();
+  await expect(page.getByRole('status')).toContainText('Получены данные от API');
+  await expect(page.locator('.thinking')).toContainText('файлов 1 · изображений 0 · stream=true');
+  await page.clock.fastForward(61_000);
+  await expect(page.locator('.message-assistant .markdown')).toHaveText('Итого 42.');
+  await page.getByText('Ошибки перед повтором (1)').click();
+  await expect(page.locator('.response-diagnostics')).toContainText('за 60 секунд');
+  await page.getByText('Отправленные запросы (2)').click();
+  await expect(page.locator('.response-diagnostics')).toContainText('файлов 0 · изображений 1 · stream=false');
+});
+
+test('normalizes the MIME type and renders scan and outline pages without a text layer', async ({ page }) => {
+  await configure(page);
+  const decoder = await page.request.get('./pdfjs/wasm/jbig2.wasm');
+  expect(decoder.headers()['content-type']).toBe('application/wasm');
+  const original = pdfWithObjects([
+    '<< /Type /Catalog /Pages 2 0 R >>',
+    '<< /Type /Pages /Count 2 /Kids [3 0 R 6 0 R] >>',
+    '<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Resources << /XObject << /Scan 4 0 R >> >> /Contents 5 0 R >>',
+    pdfStream('DC0808>\n', '/Type /XObject /Subtype /Image /Width 1 /Height 1 /BitsPerComponent 8 /ColorSpace /DeviceRGB /Filter /ASCIIHexDecode'),
+    pdfStream('q 100 0 0 100 50 50 cm /Scan Do Q\n'),
+    '<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Resources << >> /Contents 7 0 R >>',
+    pdfStream('0 0 1 rg 50 50 100 100 re f\n'),
+  ]);
+  const urls: string[] = [];
+  let attempts = 0;
+  await page.route('https://api.example.test/v1/chat/completions', route => {
+    const user = route.request().postDataJSON().messages.find((message: { role: string }) => message.role === 'user');
+    if (++attempts === 1) {
+      expect(user.content).toEqual([pdfPrompt, {
+        type: 'file', file: { filename: 'scan.pdf', file_data: `data:application/pdf;base64,${original.toString('base64')}` },
+      }]);
+      return route.fulfill({ status: 415, json: { error: { message: 'PDF files are not supported' } } });
+    }
+    expect(user.content).toEqual([
+      pdfPrompt,
+      { type: 'text', text: 'PDF «scan.pdf», страница 1 из 2' },
+      { type: 'image_url', image_url: { url: expect.stringMatching(/^data:image\/jpeg;base64,/) } },
+      { type: 'text', text: 'PDF «scan.pdf», страница 2 из 2' },
+      { type: 'image_url', image_url: { url: expect.stringMatching(/^data:image\/jpeg;base64,/) } },
+    ]);
+    urls.push(user.content[2].image_url.url, user.content[4].image_url.url);
+    return route.fulfill({ json: { choices: [{ message: { content: 'В документе две страницы.' }, finish_reason: 'stop' }] } });
+  });
+  await page.getByLabel('Загрузить файлы').setInputFiles({ name: 'scan.pdf', mimeType: 'application/octet-stream', buffer: original });
+  await expect(page.locator('.composer a[download="scan.pdf"]')).toBeVisible();
+  await page.getByRole('button', { name: 'Отправить сообщение' }).click();
+  await expect(page.locator('.message-assistant .markdown')).toHaveText('В документе две страницы.');
+  const pixels = await page.evaluate(async images => Promise.all(images.map(async url => {
+    const image = new Image();
+    image.src = url;
+    await image.decode();
+    const canvas = document.createElement('canvas');
+    canvas.width = image.width;
+    canvas.height = image.height;
+    const context = canvas.getContext('2d')!;
+    context.drawImage(image, 0, 0);
+    return [...context.getImageData(canvas.width / 2, canvas.height / 2, 1, 1).data];
+  })), urls);
+  expect(pixels[0][0]).toBeGreaterThan(200);
+  expect(pixels[0][2]).toBeLessThan(30);
+  expect(pixels[1][0]).toBeLessThan(30);
+  expect(pixels[1][2]).toBeGreaterThan(200);
+  expect(attempts).toBe(2);
 });
 
 test('large image batches survive reload and surface the provider rejection', async ({ page }) => {

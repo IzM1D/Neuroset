@@ -9,7 +9,7 @@ import AttachmentList from './AttachmentList';
 import MessageView, { type RunProgress } from './MessageView';
 import SettingsDialog from './SettingsDialog';
 import { loadChats, loadSettings, saveChats, saveSettings } from './storage';
-import { createChat, type Chat, type FileAttachment, type Message, type Settings } from './types';
+import { createChat, type Chat, type CompletionRequestInfo, type FileAttachment, type Message, type Settings } from './types';
 
 const suggestions = [
   { icon: PenLine, title: 'Написать текст', description: 'Найти нужные слова', prompt: 'Помоги написать текст. Сначала уточни тему, аудиторию и желаемый стиль.' },
@@ -193,6 +193,7 @@ export default function App() {
     let firstRequestAt: number | undefined;
     let firstTokenMs: number | undefined;
     const retryErrors: string[] = [];
+    const requests: CompletionRequestInfo[] = [];
     let pendingFrame = 0;
     const updateResponse = (patch: Partial<Message>) => updateChat(chatId, chat => ({ ...chat,
       messages: chat.messages.map(message => message.id === response.id ? { ...message, ...patch } : message),
@@ -222,6 +223,10 @@ export default function App() {
             return { ...previous, activity: stage, lastSignalAt: now, tokenReceived: previous.tokenReceived || tokenReceived };
           });
         },
+        onRequest: settings.debugMode ? request => {
+          requests.push(request);
+          setRunProgress(previous => previous && { ...previous, request });
+        } : undefined,
         onRetry: (error, retry) => {
           retryErrors.push(diagnosticError(error, settings));
           ({ content, reasoning } = checkpoint);
@@ -252,7 +257,7 @@ export default function App() {
     } finally {
       cancelAnimationFrame(pendingFrame);
       updateChat(chatId, chat => ({ ...chat, messages: chat.messages.map(message => message.id === response.id ? {
-        ...message, diagnostics: { elapsedMs: Date.now() - generationStartedAt, firstTokenMs, retryErrors },
+        ...message, diagnostics: { elapsedMs: Date.now() - generationStartedAt, firstTokenMs, retryErrors, requests },
         steps: message.steps?.map(step => step.status === 'running' ? { ...step, status: 'error', output: 'Действие прервано.' } : step),
       } : message) }));
       controller.current = null;

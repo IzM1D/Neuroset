@@ -1,4 +1,5 @@
-import type { ApiMessage, Message, Settings, ToolCall, ToolDefinition } from './types';
+import { codeCliBaseUrl, codeCliLocalProxy, useLocalCodeCli } from './codeCli';
+import type { ApiMessage, CompletionRequestInfo, Message, Settings, ToolCall, ToolDefinition } from './types';
 
 export function endpoint(baseUrl: string, resource = 'chat/completions'): string {
   let url: URL;
@@ -6,8 +7,10 @@ export function endpoint(baseUrl: string, resource = 'chat/completions'): string
   if (!['https:', 'http:'].includes(url.protocol) || url.username || url.password) {
     throw new Error('Адрес API должен начинаться с https:// или http:// и не содержать логин и пароль.');
   }
-  url.pathname = url.pathname.replace(/\/+$/, '').replace(/\/chat\/completions$/, '') + '/' + resource;
+  const path = url.pathname.replace(/\/+$/, '').replace(/\/chat\/completions$/, '');
   url.hash = '';
+  if (useLocalCodeCli && !url.search && url.origin + path === codeCliBaseUrl) return `${codeCliLocalProxy}/${resource}`;
+  url.pathname = `${path}/${resource}`;
   return url.toString();
 }
 
@@ -15,11 +18,20 @@ export function headers(apiKey: string): Record<string, string> {
   return { 'Content-Type': 'application/json', ...(apiKey.trim() ? { Authorization: `Bearer ${apiKey.trim()}` } : {}) };
 }
 
+const rateLimitMessage = 'Провайдер API ограничил запросы к модели. Подождите и повторите запрос.';
+
+function isRateLimit(value: unknown): boolean {
+  return typeof value === 'string' && /\brate_limit_exceeded\b/i.test(value);
+}
+
 function providerError(data: unknown): string | undefined {
   if (!data || typeof data !== 'object' || !('error' in data) || !data.error) return;
   const error = data.error;
-  if (typeof error === 'string') return error;
-  if (typeof error === 'object' && 'message' in error && typeof error.message === 'string') return error.message;
+  if (typeof error === 'string') return isRateLimit(error) ? rateLimitMessage : error;
+  if (typeof error === 'object') {
+    if (['code', 'type', 'message'].some(key => isRateLimit((error as Record<string, unknown>)[key]))) return rateLimitMessage;
+    if ('message' in error && typeof error.message === 'string') return error.message;
+  }
   return 'API вернул ошибку.';
 }
 
@@ -44,7 +56,7 @@ export async function checkResponse(response: Response) {
   } catch { /* Providers can return a plain-text error body. */ }
   const hints: Record<number, string> = {
     401: 'Проверьте API-ключ в настройках.', 403: 'Нет доступа к API или выбранной модели.',
-    404: 'Проверьте адрес API и название модели.', 429: 'Лимит запросов или баланс исчерпан. Попробуйте позже.',
+    404: 'Проверьте адрес API и название модели.', 429: rateLimitMessage,
   };
   throw new ProviderRequestError(response.status,
     `HTTP ${response.status}: ${detail || hints[response.status] || response.statusText || 'Сервер не смог обработать запрос.'}`,
@@ -96,9 +108,12 @@ export async function* sseData(body: ReadableStream<Uint8Array>, onData?: () => 
 
 export type CompletionActivity = 'request' | 'headers' | 'data' | 'reasoning' | 'answer' | 'tool-call';
 
+export class EmptyCompletionError extends Error {}
+
 export interface CompletionObservers {
   onActivity?: (activity: CompletionActivity) => void;
   onReasoning?: (text: string, first: boolean) => void;
+  onRequest?: (request: CompletionRequestInfo) => void;
 }
 
 export async function requestCompletion(settings: Settings, messages: ApiMessage[], signal: AbortSignal, onText: (text: string) => void,
@@ -112,9 +127,18 @@ export async function requestCompletion(settings: Settings, messages: ApiMessage
     ...(reasoningEffort ? { reasoning_effort: reasoningEffort } : {}),
     ...(!settings.ultraEffort && settings.maxTokens !== '' ? { max_tokens: Number(settings.maxTokens) } : {}),
   };
+  const payload = JSON.stringify(body);
   observers?.onActivity?.('request');
+  if (observers?.onRequest) {
+    const parts = messages.flatMap(message => Array.isArray(message.content) ? message.content : []);
+    observers.onRequest({
+      bytes: new Blob([payload]).size, stream: body.stream,
+      files: parts.filter(part => part.type === 'file').length,
+      images: parts.filter(part => part.type === 'image_url').length,
+    });
+  }
   const response = await fetch(endpoint(settings.baseUrl), {
-    method: 'POST', headers: headers(settings.apiKey), body: JSON.stringify(body), signal,
+    method: 'POST', headers: headers(settings.apiKey), body: payload, signal,
   });
   await checkResponse(response);
   observers?.onActivity?.('headers');
@@ -139,9 +163,9 @@ export async function requestCompletion(settings: Settings, messages: ApiMessage
   };
   const accept = (text: unknown) => {
     if (typeof text === 'string' && text) {
-      receivedText = true;
+      receivedText ||= /\S/.test(text);
       content += text;
-      observers?.onActivity?.('answer');
+      if (receivedText) observers?.onActivity?.('answer');
       onText(text);
     }
   };
@@ -168,15 +192,16 @@ export async function requestCompletion(settings: Settings, messages: ApiMessage
       accept(choice?.delta?.content);
       accept(choice?.delta?.refusal);
       acceptCalls(choice?.delta?.tool_calls, true);
-      if (choice?.finish_reason != null) { finishReason = choice.finish_reason; finished = true; }
+      if (choice?.finish_reason != null) { finishReason = choice.finish_reason; finished = true; break; }
     }
-    if (!finished) throw new Error('Поток ответа прервался. Попробуйте повторить запрос.');
+    if (!finished && (receivedText || receivedReasoning || calls.size)) throw new Error('Поток ответа прервался. Попробуйте повторить запрос.');
   } else {
-    const data = await response.json();
+    const body = await response.text();
+    const data = body.trim() ? JSON.parse(body) : null;
     observers?.onActivity?.('data');
     const error = providerError(data);
     if (error) throw new ProviderRequestError(response.status, error, responseDetail(response, JSON.stringify(data, null, 2)));
-    const choice = data.choices?.[0];
+    const choice = data?.choices?.[0];
     acceptReasoning(choice?.message?.reasoning_content, choice?.message?.reasoning);
     accept(choice?.message?.content);
     accept(choice?.message?.refusal);
@@ -184,7 +209,7 @@ export async function requestCompletion(settings: Settings, messages: ApiMessage
     finishReason = choice?.finish_reason;
   }
   if (!receivedText && !calls.size && receivedReasoning) throw new Error('API завершил генерацию без итогового ответа.');
-  if (!receivedText && !calls.size) throw new Error('Модель вернула пустой ответ. Проверьте модель и параметры генерации.');
+  if (!receivedText && !calls.size) throw new EmptyCompletionError('API вернул пустой ответ от модели.');
   const toolCalls = [...calls.entries()].sort(([a], [b]) => a - b).map(([, call]) => call);
   if (toolCalls.length && finishReason === 'length') throw new Error('API обрезал вызов инструмента по длине. Действие не выполнено.');
   if (toolCalls.some(call => !call.id || !call.function.name) || new Set(toolCalls.map(call => call.id)).size !== toolCalls.length) {
@@ -201,7 +226,7 @@ export async function completeChat(settings: Settings, messages: Message[], sign
 }
 
 export function friendlyError(error: unknown): string {
-  if (error instanceof TypeError) return 'Не удалось подключиться к API. Проверьте адрес и сеть. Сервер должен разрешать CORS для этого сайта; на GitHub Pages используйте HTTPS API.';
+  if (error instanceof TypeError) return 'Браузер не получил ответ от API. Проверьте адрес, доступность сервера и сеть. Для запроса с сайта также требуется разрешение CORS.';
   return error instanceof Error ? error.message : 'Не удалось выполнить запрос.';
 }
 

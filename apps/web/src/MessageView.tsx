@@ -6,7 +6,7 @@ import rehypeHighlight from 'rehype-highlight';
 import rehypeKatex from 'rehype-katex';
 import 'katex/dist/katex.min.css';
 import { Check, Copy, Pencil, RotateCcw } from 'lucide-react';
-import type { Message } from './types';
+import type { CompletionRequestInfo, Message } from './types';
 import { ImageCard, ToolSteps } from './ToolResults';
 import AttachmentList from './AttachmentList';
 import type { CompletionActivity } from './api';
@@ -17,6 +17,7 @@ export interface RunProgress {
   lastSignalAt?: number;
   activity?: CompletionActivity;
   tokenReceived?: boolean;
+  request?: CompletionRequestInfo;
 }
 
 const activityLabels: Record<CompletionActivity, string> = {
@@ -27,6 +28,10 @@ const activityLabels: Record<CompletionActivity, string> = {
   answer: 'Получены фрагменты ответа',
   'tool-call': 'Получен вызов инструмента',
 };
+
+function describeRequest(request: CompletionRequestInfo): string {
+  return `POST · ${request.bytes.toLocaleString('ru-RU')} байт · файлов ${request.files} · изображений ${request.images} · stream=${request.stream}`;
+}
 
 function GenerationProgress({ progress }: { progress: RunProgress }) {
   const [now, setNow] = useState(Date.now);
@@ -42,6 +47,7 @@ function GenerationProgress({ progress }: { progress: RunProgress }) {
     <small>
       <span role="status">{progress.status}{progress.activity && ` · ${activityLabels[progress.activity]}`}{waitingForToken && ' · Ожидание первого токена от API'}</span>
       <span className="thinking-elapsed"> · {progress.lastSignalAt !== undefined ? 'С последнего сигнала' : 'Прошло'} {elapsed}</span>
+      {progress.request && <><br />{describeRequest(progress.request)}</>}
     </small>
   </div>;
 }
@@ -106,6 +112,10 @@ export default function MessageView({ message, busy, debugMode, progress, canRet
       {diagnostics && <div className="response-diagnostics">
         {message.error || message.interrupted ? 'Время выполнения' : 'Время ответа'} {formatDuration(diagnostics.elapsedMs)}
         {diagnostics.firstTokenMs !== undefined && ` · До первого токена ${formatDuration(diagnostics.firstTokenMs)}`}
+        {!!diagnostics.requests?.length && <details>
+          <summary>Отправленные запросы ({diagnostics.requests.length})</summary>
+          <ol>{diagnostics.requests.map((request, index) => <li key={index}>{describeRequest(request)}</li>)}</ol>
+        </details>}
         {!!diagnostics.retryErrors.length && <details>
           <summary>Ошибки перед повтором ({diagnostics.retryErrors.length})</summary>
           <ol>{diagnostics.retryErrors.map((error, index) => <li key={index}>{error}</li>)}</ol>

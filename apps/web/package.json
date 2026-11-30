@@ -13,6 +13,7 @@
   "dependencies": {
     "katex": "^0.16.47",
     "lucide-react": "^0.468.0",
+    "pdfjs-dist": "^6.5.438",
     "react": "^19.0.0",
     "react-dom": "^19.0.0",
     "react-markdown": "^10.0.0",
@@ -29,6 +30,7 @@
     "@vitejs/plugin-react": "^5.0.0",
     "typescript": "~5.9.3",
     "vite": "^7.3.0",
+    "vite-plugin-static-copy": "^4.1.1",
     "vitest": "^4.1.11"
   }
 }
