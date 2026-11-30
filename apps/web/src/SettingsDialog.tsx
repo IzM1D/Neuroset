@@ -106,6 +106,7 @@ export default function SettingsDialog({ settings, onSave, onClose }: Props) {
         </details>
         <label className="theme-field">Оформление<select value={draft.theme} onChange={event => set('theme', event.target.value as Settings['theme'])}><option value="dark">Тёмное</option><option value="light">Светлое</option></select></label>
         {error && <p className="error-notice" role="alert">{error}</p>}
+        <label className="checkbox-row"><input type="checkbox" role="switch" checked={draft.debugMode} onChange={event => set('debugMode', event.target.checked)} />Режим отладки</label>
       </div>
       <div className="dialog-footer"><button type="button" className="secondary-button" onClick={onClose}>Отмена</button><button className="primary-button" type="submit">Сохранить настройки</button></div>
     </form>

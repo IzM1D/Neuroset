@@ -88,18 +88,31 @@ describe('tool conversation', () => {
   });
 
   it('returns tool output with matching call ID, and preserves complete protocol in subsequent turns', async () => {
-    const fetchMock = vi.fn().mockResolvedValueOnce(response({ content: null, tool_calls: [call('current_time')] })).mockResolvedValueOnce(response({ content: 'Сейчас полдень.' }));
+    const fetchMock = vi.fn().mockResolvedValueOnce(response({ content: null, tool_calls: [call('current_time')] }))
+      .mockResolvedValueOnce(Response.json({ error: { message: 'Try again' } }, { status: 503 }))
+      .mockResolvedValueOnce(response({ content: 'Сейчас полдень.' }));
     vi.stubGlobal('fetch', fetchMock);
     vi.mocked(executeTool).mockResolvedValue({ text: '{"time":"12:00"}' });
     const events = callbacks();
     await runConversation(defaultSettings, [{ id: 'u', role: 'user', content: 'Который час?' }], new AbortController().signal, events);
     const next = JSON.parse(fetchMock.mock.calls[1][1].body);
+    expect(fetchMock.mock.calls[2][1].body).toBe(fetchMock.mock.calls[1][1].body);
+    expect(executeTool).toHaveBeenCalledTimes(1);
     expect(next.messages.slice(-2)).toEqual([
       { role: 'assistant', content: null, tool_calls: [call('current_time')] },
       { role: 'tool', tool_call_id: 'call-1', content: '{"time":"12:00"}' },
     ]);
     expect(events.steps.map(step => step.status)).toEqual(['running', 'done']);
     expect(events.protocols.at(-1)).toHaveLength(3);
+  });
+
+  it('cancels an automatic retry during its delay', async () => {
+    const abort = new AbortController();
+    const fetchMock = vi.fn().mockRejectedValue(new TypeError('Failed to fetch'));
+    vi.stubGlobal('fetch', fetchMock);
+    const run = runConversation(defaultSettings, [], abort.signal, { ...callbacks(), onRetry: () => setTimeout(() => abort.abort(), 0) });
+    await expect(run).rejects.toMatchObject({ name: 'AbortError' });
+    expect(fetchMock).toHaveBeenCalledTimes(1);
   });
 
   it('refuses unknown filesystem tools without executing them', async () => {

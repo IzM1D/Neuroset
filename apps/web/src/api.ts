@@ -24,7 +24,13 @@ function providerError(data: unknown): string | undefined {
 }
 
 export class ProviderRequestError extends Error {
-  constructor(readonly status: number, message: string) { super(message); }
+  constructor(readonly status: number, message: string, readonly detail: string) { super(message); }
+}
+
+function responseDetail(response: Response, body: string): string {
+  const requestId = response.headers.get('x-request-id') || response.headers.get('request-id');
+  return [`HTTP ${response.status}${response.statusText ? ` ${response.statusText}` : ''}`, requestId && `ID запроса: ${requestId}`, body]
+    .filter(Boolean).join('\n');
 }
 
 export async function checkResponse(response: Response) {
@@ -40,7 +46,9 @@ export async function checkResponse(response: Response) {
     401: 'Проверьте API-ключ в настройках.', 403: 'Нет доступа к API или выбранной модели.',
     404: 'Проверьте адрес API и название модели.', 429: 'Лимит запросов или баланс исчерпан. Попробуйте позже.',
   };
-  throw new ProviderRequestError(response.status, `HTTP ${response.status}: ${detail || hints[response.status] || response.statusText || 'Сервер не смог обработать запрос.'}`);
+  throw new ProviderRequestError(response.status,
+    `HTTP ${response.status}: ${detail || hints[response.status] || response.statusText || 'Сервер не смог обработать запрос.'}`,
+    responseDetail(response, text));
 }
 
 export async function discoverModels(settings: Settings, signal: AbortSignal): Promise<string[]> {
@@ -150,9 +158,11 @@ export async function requestCompletion(settings: Settings, messages: ApiMessage
     for await (const event of sseData(response.body, () => observers?.onActivity?.('data'))) {
       if (event.trim() === '[DONE]') { finished = true; break; }
       let data;
-      try { data = JSON.parse(event); } catch { throw new Error('API вернул некорректный поток ответа.'); }
+      try { data = JSON.parse(event); } catch (cause) {
+        throw new ProviderRequestError(response.status, 'API вернул некорректный поток ответа.', responseDetail(response, `${String(cause)}\n${event}`));
+      }
       const error = providerError(data);
-      if (error) throw new Error(error);
+      if (error) throw new ProviderRequestError(response.status, error, responseDetail(response, event));
       const choice = data.choices?.[0];
       acceptReasoning(choice?.delta?.reasoning_content, choice?.delta?.reasoning);
       accept(choice?.delta?.content);
@@ -165,7 +175,7 @@ export async function requestCompletion(settings: Settings, messages: ApiMessage
     const data = await response.json();
     observers?.onActivity?.('data');
     const error = providerError(data);
-    if (error) throw new Error(error);
+    if (error) throw new ProviderRequestError(response.status, error, responseDetail(response, JSON.stringify(data, null, 2)));
     const choice = data.choices?.[0];
     acceptReasoning(choice?.message?.reasoning_content, choice?.message?.reasoning);
     accept(choice?.message?.content);
@@ -193,4 +203,13 @@ export async function completeChat(settings: Settings, messages: Message[], sign
 export function friendlyError(error: unknown): string {
   if (error instanceof TypeError) return 'Не удалось подключиться к API. Проверьте адрес и сеть. Сервер должен разрешать CORS для этого сайта; на GitHub Pages используйте HTTPS API.';
   return error instanceof Error ? error.message : 'Не удалось выполнить запрос.';
+}
+
+export function diagnosticError(error: unknown, settings: Settings): string {
+  let message = error instanceof ProviderRequestError ? `${error.message}\n\n${error.detail}` :
+    error instanceof Error ? (error.name === 'Error' ? error.message : String(error)) : String(error);
+  for (const key of [settings.apiKey.trim(), settings.searchKey.trim()]) {
+    if (key) message = message.replaceAll(key, '[скрыто]');
+  }
+  return message;
 }

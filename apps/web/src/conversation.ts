@@ -28,6 +28,24 @@ interface Callbacks extends CompletionObservers {
   onImages: (images: ImageArtifact[]) => void;
   onProtocol: (messages: ApiMessage[]) => void;
   onStatus?: (status: string) => void;
+  onRetry?: (error: unknown, retry: number) => void;
+}
+
+export const maxCompletionRetries = 5;
+
+function waitForRetry(delay: number, signal: AbortSignal): Promise<void> {
+  signal.throwIfAborted();
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => {
+      signal.removeEventListener('abort', abort);
+      resolve();
+    }, delay);
+    function abort() {
+      clearTimeout(timer);
+      reject(signal.reason);
+    }
+    signal.addEventListener('abort', abort, { once: true });
+  });
 }
 
 export async function runConversation(settings: Settings, history: Message[], signal: AbortSignal, callbacks: Callbacks, imageModel?: string) {
@@ -47,14 +65,20 @@ ${imageModel ? 'The user enabled image generation for THIS turn. Call image_gene
   let working: ApiMessage[] = [];
   let reasoningEffort: 'xhigh' | 'high' | undefined = ultra ? 'xhigh' : undefined;
   async function complete(context: ApiMessage[], onText: Callbacks['onText'], allowed: ToolDefinition[], forceTool?: string) {
-    for (;;) {
+    for (let attempt = 0; ; attempt++) {
       signal.throwIfAborted();
       try {
         return await requestCompletion(settings, context, signal, onText, allowed, forceTool, reasoningEffort, callbacks);
       } catch (error) {
-        if (!reasoningEffort || !(error instanceof ProviderRequestError) || ![400, 422].includes(error.status) ||
-            !/reasoning[_ ]effort|\bxhigh\b/i.test(error.message)) throw error;
-        reasoningEffort = reasoningEffort === 'xhigh' ? 'high' : undefined;
+        signal.throwIfAborted();
+        if (attempt >= maxCompletionRetries) throw error;
+        callbacks.onRetry?.(error, attempt + 1);
+        if (reasoningEffort && error instanceof ProviderRequestError && [400, 422].includes(error.status) &&
+            /reasoning[_ ]effort|\bxhigh\b/i.test(error.message)) {
+          reasoningEffort = reasoningEffort === 'xhigh' ? 'high' : undefined;
+        } else {
+          await waitForRetry(250 * 2 ** attempt, signal);
+        }
       }
     }
   }

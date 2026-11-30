@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { ArrowDown, ArrowUp, BookOpen, Brain, Check, ChevronDown, Code2, Download, Globe, ImagePlus, Lightbulb, Menu, MessageCircle, Moon, Paperclip, PanelLeftClose, Pencil, PenLine, Plus, Search, Settings2, Sparkles, Square, Sun, Trash2, X } from 'lucide-react';
-import { discoverModels, friendlyError } from './api';
-import { runConversation } from './conversation';
+import { diagnosticError, discoverModels, friendlyError } from './api';
+import { maxCompletionRetries, runConversation } from './conversation';
 import { isImageModel, selectImageModel } from './images';
 import { removeImages } from './assets';
 import { chatImageIds, importAttachment } from './attachments';
@@ -178,16 +178,21 @@ export default function App() {
     const chatId = activeChat.id;
     const response: Message = { id: crypto.randomUUID(), role: 'assistant', content: '' };
     const abort = new AbortController();
+    const generationStartedAt = Date.now();
     const retained = new Set(chatImageIds({ ...activeChat, messages: history, draftAttachments: [] }));
     void removeImages(chatImageIds(activeChat).filter(id => !retained.has(id))).catch(() => {});
     controller.current = abort;
     setBusy({ chatId, messageId: response.id });
-    setRunProgress({ status: 'Подготовка запроса', startedAt: Date.now() });
+    setRunProgress({ status: 'Подготовка запроса', startedAt: generationStartedAt });
     follow.current = true;
     updateChat(chatId, chat => ({ ...chat, messages: [...history, response], draft: '', draftAttachments: [], updatedAt: Date.now(),
       title: chat.messages.length === 0 ? (history[0]?.content.slice(0, 55) || history[0]?.attachments?.[0]?.name.slice(0, 55) || 'Новый чат') : chat.title }));
     let content = '';
     let reasoning = '';
+    let checkpoint = { content, reasoning };
+    let firstRequestAt: number | undefined;
+    let firstTokenMs: number | undefined;
+    const retryErrors: string[] = [];
     let pendingFrame = 0;
     const updateResponse = (patch: Partial<Message>) => updateChat(chatId, chat => ({ ...chat,
       messages: chat.messages.map(message => message.id === response.id ? { ...message, ...patch } : message),
@@ -201,14 +206,29 @@ export default function App() {
         onStatus: status => setRunProgress({ status, startedAt: Date.now() }),
         onActivity: activity => {
           const now = Date.now();
+          const tokenReceived = activity === 'reasoning' || activity === 'answer';
+          if (activity === 'request') {
+            checkpoint = { content, reasoning };
+            firstRequestAt ??= now;
+          } else if (tokenReceived && firstRequestAt !== undefined) {
+            firstTokenMs ??= now - firstRequestAt;
+          }
           setRunProgress(previous => {
             if (!previous) return previous;
             if (activity === 'request') return { status: previous.status, startedAt: now, activity };
             const lastStage = previous.activity;
             const stage = activity === 'data' && lastStage && lastStage !== 'request' && lastStage !== 'headers'
               ? lastStage : activity;
-            return { ...previous, activity: stage, lastSignalAt: now };
+            return { ...previous, activity: stage, lastSignalAt: now, tokenReceived: previous.tokenReceived || tokenReceived };
           });
+        },
+        onRetry: (error, retry) => {
+          retryErrors.push(diagnosticError(error, settings));
+          ({ content, reasoning } = checkpoint);
+          cancelAnimationFrame(pendingFrame);
+          pendingFrame = 0;
+          flushResponse();
+          setRunProgress({ status: `Повтор запроса ${retry} из ${maxCompletionRetries}`, startedAt: Date.now() });
         },
         onReasoning: (text, first) => {
           reasoning += (first && reasoning ? '\n\n' : '') + text;
@@ -228,11 +248,12 @@ export default function App() {
       }, requestedImage);
       flushResponse();
     } catch (cause) {
-      updateResponse({ content, reasoning: reasoning || undefined, ...(abort.signal.aborted ? { interrupted: true } : { error: friendlyError(cause) }) });
+      updateResponse({ content, reasoning: reasoning || undefined, ...(abort.signal.aborted ? { interrupted: true } : { error: diagnosticError(cause, settings) }) });
     } finally {
       cancelAnimationFrame(pendingFrame);
       updateChat(chatId, chat => ({ ...chat, messages: chat.messages.map(message => message.id === response.id ? {
-        ...message, steps: message.steps?.map(step => step.status === 'running' ? { ...step, status: 'error', output: 'Действие прервано.' } : step),
+        ...message, diagnostics: { elapsedMs: Date.now() - generationStartedAt, firstTokenMs, retryErrors },
+        steps: message.steps?.map(step => step.status === 'running' ? { ...step, status: 'error', output: 'Действие прервано.' } : step),
       } : message) }));
       controller.current = null;
       setBusy(null);
@@ -267,7 +288,7 @@ export default function App() {
   }
 
   function exportChat() {
-    const markdown = `# ${activeChat.title}\n\n` + activeChat.messages.map(message => `## ${message.role === 'user' ? 'Вы' : 'Neuroset'}\n\n${message.content}${message.attachments?.length ? '\n\n' + message.attachments.map(image => `Вложение: ${image.name}`).join('\n') : ''}${message.error ? `\n\nОшибка: ${message.error}` : ''}`).join('\n\n---\n\n');
+    const markdown = `# ${activeChat.title}\n\n` + activeChat.messages.map(message => `## ${message.role === 'user' ? 'Вы' : 'Neuroset'}\n\n${message.content}${message.attachments?.length ? '\n\n' + message.attachments.map(image => `Вложение: ${image.name}`).join('\n') : ''}${message.error ? `\n\n${settings.debugMode ? message.error : 'Не удалось получить ответ.'}` : ''}`).join('\n\n---\n\n');
     const url = URL.createObjectURL(new Blob([markdown], { type: 'text/markdown;charset=utf-8' }));
     const link = document.createElement('a');
     link.href = url;
@@ -331,7 +352,7 @@ export default function App() {
           follow.current = element.scrollHeight - element.scrollTop - element.clientHeight < 90;
           setShowScroll(!follow.current);
         }}><div className="messages">
-          {activeChat.messages.map((message, index) => <MessageView key={message.id} message={message} busy={!!busy || uploading} progress={busy?.messageId === message.id ? runProgress : null} canRetry={message.role === 'assistant' && index === activeChat.messages.length - 1} onRetry={() => retry(index)} onEdit={() => {
+          {activeChat.messages.map((message, index) => <MessageView key={message.id} message={message} busy={!!busy || uploading} debugMode={settings.debugMode} progress={busy?.messageId === message.id ? runProgress : null} canRetry={message.role === 'assistant' && index === activeChat.messages.length - 1} onRetry={() => retry(index)} onEdit={() => {
             setEditingId(message.id);
             replaceDraftAttachments(message.attachments || []);
             updateChat(activeChat.id, chat => ({ ...chat, draft: message.content }));

@@ -9,6 +9,7 @@ export interface Settings {
   stream: boolean;
   ultraEffort: boolean;
   theme: 'dark' | 'light';
+  debugMode: boolean;
   webEnabled: boolean;
   pythonEnabled: boolean;
   searchKey: string;
@@ -58,6 +59,7 @@ export interface Message {
   error?: string;
   interrupted?: boolean;
   steps?: ToolStep[];
+  diagnostics?: { elapsedMs: number; firstTokenMs?: number; retryErrors: string[] };
   images?: ImageArtifact[];
   attachments?: FileAttachment[];
   protocol?: ApiMessage[];
@@ -79,6 +81,7 @@ export const defaultSettings: Settings = {
   model: '',
   systemPrompt: '',
   temperature: '',
+  debugMode: false,
   maxTokens: '',
   stream: true,
   ultraEffort: false,

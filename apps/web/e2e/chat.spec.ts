@@ -1,12 +1,13 @@
 import { expect, test, type Page } from '@playwright/test';
 
-async function configure(page: Page) {
+async function configure(page: Page, debugMode = false) {
   await page.route('https://api.example.test/v1/models', route => route.fulfill({ json: { data: [{ id: 'test-model' }, { id: 'gpt-image-2' }] } }));
   await page.goto('./');
   await page.getByRole('button', { name: 'Подключить модель' }).click();
   await page.getByLabel('Адрес API').fill('https://api.example.test/v1');
   await page.getByLabel('API-ключ', { exact: true }).fill('test-key');
   await page.getByLabel('Модель', { exact: true }).fill('test-model');
+  if (debugMode) await page.getByRole('switch', { name: 'Режим отладки' }).check();
   await page.getByRole('button', { name: 'Сохранить настройки' }).click();
 }
 
@@ -122,16 +123,17 @@ test('shows API activity and reasoning after a wait beyond the old timeout', asy
   });
   const replyWith = (event?: string) => page.evaluate(event =>
     (window as Window & { replyWith: (event?: string) => Promise<void> }).replyWith(event), event);
-  await configure(page);
+  await configure(page, true);
   await page.getByRole('textbox', { name: 'Сообщение', exact: true }).fill('Изучи документ');
   await page.getByRole('button', { name: 'Отправить сообщение' }).click();
-  await expect(page.getByRole('status')).toContainText('Ожидание первого сигнала от API');
+  await expect(page.getByRole('status')).toContainText('Ожидание первого токена от API');
   await page.clock.fastForward(660_000);
   await expect(page.locator('.thinking-elapsed')).toContainText(/Прошло 11:[0-5][0-9]/);
   await expect(page.getByRole('button', { name: 'Остановить ответ' })).toBeEnabled();
 
   await replyWith();
   await expect(page.getByRole('status')).toContainText('API открыл ответ');
+  await expect(page.getByRole('status')).toContainText('Ожидание первого токена от API');
   await replyWith('data: {"choices":[{"delta":{"reasoning_content":"Читаю ","reasoning":"дубликат"}}]}\n\ndata: {"choices":[{"delta":{"reasoning":"документ."}}]}\n\n');
   await expect(page.getByRole('status')).toContainText('Получены фрагменты размышлений');
   await page.getByText('Размышления от API', { exact: true }).click();
@@ -148,15 +150,36 @@ test('shows API activity and reasoning after a wait beyond the old timeout', asy
   await expect(page.locator('.markdown')).toHaveText('Документ обработан.');
   await replyWith('data: [DONE]\n\n');
   await expect(page.getByRole('button', { name: 'Повторить ответ' })).toBeEnabled();
+  await expect(page.locator('.response-diagnostics')).toContainText('До первого токена');
   await page.reload();
   await page.getByText('Размышления от API', { exact: true }).click();
   await expect(page.locator('.reasoning > div')).toHaveText('Читаю документ.');
 });
 
+test('automatically replaces a partial stream and keeps diagnostics hidden by default', async ({ page }) => {
+  let attempts = 0;
+  await page.route('https://api.example.test/v1/chat/completions', route => {
+    const first = ++attempts === 1;
+    const event = { choices: [{ delta: { content: first ? 'Незавершённый ответ' : 'Готовый ответ', reasoning: 'Размышления' } }] };
+    return route.fulfill({ contentType: 'text/event-stream', body: `data: ${JSON.stringify(event)}\n\n${first ? '' : 'data: [DONE]\n\n'}` });
+  });
+  await configure(page);
+  await page.getByRole('textbox', { name: 'Сообщение', exact: true }).fill('Тест потока');
+  await page.getByRole('button', { name: 'Отправить сообщение' }).click();
+  await expect(page.locator('.message-assistant .markdown')).toHaveText('Готовый ответ');
+  expect(attempts).toBe(2);
+  await expect(page.locator('.message-assistant')).toHaveCount(1);
+  await expect(page.locator('.thinking, .reasoning, .response-diagnostics, .message-error')).toHaveCount(0);
+});
+
 test('errors are recoverable, cancellation releases composer, and unsafe HTML is inert', async ({ page }) => {
   let mode = 'error';
+  let failedRequests = 0;
   await page.route('https://api.example.test/v1/chat/completions', async route => {
-    if (mode === 'error') await route.fulfill({ status: 401, contentType: 'application/json', body: JSON.stringify({ error: { message: 'Неверный ключ' } }) });
+    if (mode === 'error') {
+      failedRequests++;
+      await route.fulfill({ status: 401, headers: { 'x-request-id': 'req-test' }, json: { error: { message: 'Неверный ключ', code: 'invalid_api_key' } } });
+    }
     else if (mode === 'slow') await new Promise<void>(resolve => {
       route.request().response().catch(() => {}).finally(() => resolve());
       setTimeout(() => { route.abort().catch(() => {}); resolve(); }, 3000);
@@ -166,7 +189,17 @@ test('errors are recoverable, cancellation releases composer, and unsafe HTML is
   await configure(page);
   await page.getByRole('textbox', { name: 'Сообщение', exact: true }).fill('Тест');
   await page.getByRole('button', { name: 'Отправить сообщение' }).click();
-  await expect(page.getByRole('alert')).toContainText('Неверный ключ');
+  await expect(page.getByRole('alert')).toHaveText('Не удалось получить ответ.', { timeout: 15_000 });
+  expect(failedRequests).toBe(6);
+  await expect(page.locator('.response-diagnostics')).toHaveCount(0);
+  await page.getByRole('button', { name: 'Настройки', exact: true }).click();
+  const debugSwitch = page.getByRole('switch', { name: 'Режим отладки' });
+  await expect(debugSwitch).not.toBeChecked();
+  await debugSwitch.check();
+  await page.getByRole('button', { name: 'Сохранить настройки' }).click();
+  await expect(page.getByRole('alert')).toContainText('HTTP 401: Неверный ключ');
+  await expect(page.getByRole('alert')).toContainText('invalid_api_key');
+  await expect(page.getByText('Ошибки перед повтором (5)')).toBeVisible();
   mode = 'slow';
   await page.getByRole('button', { name: 'Повторить ответ' }).click();
   await page.getByRole('button', { name: 'Остановить ответ' }).click();
@@ -303,7 +336,7 @@ test('paste and drop attach images, drafts stay in their chat, and mobile contro
   expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
 });
 
-test('files of any type keep their names and bytes across reload, rejection and retry', async ({ page }) => {
+test('files of any type keep their names and bytes across reload and automatic retry', async ({ page }) => {
   await configure(page);
   const files = [
     { name: 'заметки.txt', mimeType: 'text/plain', buffer: Buffer.from('Пример текста') },
@@ -329,15 +362,15 @@ test('files of any type keep their names and bytes across reload, rejection and 
     return route.fulfill({ json: { choices: [{ message: { content: 'Не могу открыть archive.zip.' }, finish_reason: 'stop' }] } });
   });
   await page.getByRole('button', { name: 'Отправить сообщение' }).click();
-  await expect(page.locator('.message-assistant')).toContainText('HTTP 415: Unsupported archive format');
+  await expect(page.locator('.message-assistant')).toContainText('Не могу открыть archive.zip.');
+  expect(attempts).toBe(2);
   await page.reload();
   await expect(page.locator('.message-user a[download]')).toHaveCount(files.length);
-  await page.getByRole('button', { name: 'Повторить ответ' }).click();
   await expect(page.locator('.message-assistant')).toContainText('Не могу открыть archive.zip.');
 });
 
 test('large image batches survive reload and surface the provider rejection', async ({ page }) => {
-  await configure(page);
+  await configure(page, true);
   const files = [1, 2, 3, 4, 5].map(index => imageFile(`${index}.png`));
   for (const file of files.slice(0, 2)) file.buffer = Buffer.concat([file.buffer, Buffer.alloc(10 * 1024 * 1024)]);
   await page.getByLabel('Загрузить файлы').setInputFiles(files);
@@ -352,7 +385,7 @@ test('large image batches survive reload and surface the provider rejection', as
     return route.fulfill({ status: 413, contentType: 'text/plain', body: reason });
   });
   await page.getByRole('button', { name: 'Отправить сообщение' }).click();
-  await expect(page.locator('.message-assistant')).toContainText(`HTTP 413: ${reason}`);
+  await expect(page.getByRole('alert')).toContainText(`HTTP 413: ${reason}`, { timeout: 25_000 });
   await page.reload();
   await expect(page.locator('.message-user img')).toHaveCount(5);
   await expect(page.locator('.message-assistant')).toContainText(reason);

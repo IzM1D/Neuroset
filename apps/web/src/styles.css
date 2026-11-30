@@ -188,6 +188,11 @@ svg { flex-shrink: 0; }
 .reasoning { border-inline-start: 2px solid var(--strong-border); padding-inline-start: 12px; margin-bottom: 12px; color: var(--muted); font-size: .875rem; }
 .reasoning > summary { cursor: pointer; }
 .reasoning > div { margin-top: 8px; max-height: min(40vh, 320px); overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; }
+.response-diagnostics { color: var(--muted); font-size: 12px; margin-top: 10px; font-variant-numeric: tabular-nums; }
+.response-diagnostics summary { cursor: pointer; margin-top: 6px; }
+.response-diagnostics ol { padding-inline-start: 22px; }
+.response-diagnostics li, .message-error { white-space: pre-wrap; overflow-wrap: anywhere; }
+.response-diagnostics li + li { margin-top: 10px; }
 .interrupted { font-size: 12px; color: var(--muted); }
 .edit-notice { font-size: 11px; color: var(--muted); display: flex; align-items: center; justify-content: space-between; padding: 0 8px 7px; gap: 10px; }
 .storage-error { font-size: 12px; color: var(--error); padding: 8px 25px; }
