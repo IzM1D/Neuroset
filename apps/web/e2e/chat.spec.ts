@@ -371,8 +371,8 @@ test('files of any type keep their names and bytes across reload and automatic r
   await expect(page.locator('.message-assistant')).toContainText('Не могу открыть archive.zip.');
 });
 
-function pdfWithObjects(objects: string[]): Buffer {
-  let document = '%PDF-1.4\n';
+function pdfWithObjects(objects: string[], padding = ''): Buffer {
+  let document = '%PDF-1.4\n' + padding;
   const offsets = objects.map((object, index) => {
     const offset = document.length;
     document += `${index + 1} 0 obj\n${object}\nendobj\n`;
@@ -393,6 +393,44 @@ const textPdf = pdfWithObjects([
   '<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>',
   pdfStream('BT /F1 12 Tf 10 100 Td (The document total is 42.) Tj ET\n'),
 ]);
+
+test('large PDFs send every page in separate requests before answering', async ({ page }) => {
+  await configure(page, true);
+  const pageCount = 17;
+  const pdf = pdfWithObjects([
+    '<< /Type /Catalog /Pages 2 0 R >>',
+    `<< /Type /Pages /Count ${pageCount} /Kids [${Array.from({ length: pageCount }, (_, index) => `${index + 4} 0 R`).join(' ')}] >>`,
+    pdfStream('0 0 1 rg 25 25 50 50 re f\n'),
+    ...Array.from({ length: pageCount }, () => '<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Resources << >> /Contents 3 0 R >>'),
+  ], ('%' + ' '.repeat(1022) + '\n').repeat(8192));
+  const processed: number[] = [];
+  let batches = 0;
+  await page.route('https://api.example.test/v1/chat/completions', async route => {
+    const payload = route.request().postDataJSON();
+    const content = payload.messages.find((message: { role: string }) => message.role === 'user').content as Array<{ type: string; text?: string }>;
+    const images = content.filter(part => part.type === 'image_url');
+    const respond = (text: string) => route.fulfill({ json: { choices: [{ message: { content: text }, finish_reason: 'stop' }] } });
+    if (images.length) {
+      expect(payload.stream).toBe(false);
+      expect(images.length).toBeLessThanOrEqual(8);
+      const numbers = content.flatMap(part => /^PDF page (\d+) of 17$/.exec(part.text ?? '')?.slice(1).map(Number) ?? []);
+      expect(numbers).toHaveLength(images.length);
+      processed.push(...numbers);
+      batches++;
+      return respond(`Found evidence on page ${numbers.at(-1)}.`);
+    }
+    expect(content.every(part => part.type === 'text')).toBe(true);
+    expect(content.map(part => part.text).join('\n')).toContain('Found evidence on page 17.');
+    expect(processed.sort((a, b) => a - b)).toEqual(Array.from({ length: pageCount }, (_, index) => index + 1));
+    expect(batches).toBe(3);
+    return respond('В документе 17 страниц.');
+  });
+  await page.getByLabel('Загрузить файлы').setInputFiles({ name: 'book.pdf', mimeType: 'application/pdf', buffer: pdf });
+  await expect(page.locator('.composer a[download="book.pdf"]')).toHaveCount(1);
+  await page.getByRole('button', { name: 'Отправить сообщение' }).click();
+  await expect(page.locator('.message-assistant .markdown')).toHaveText('В документе 17 страниц.', { timeout: 20_000 });
+  await expect(page.locator('.message-user a[download="book.pdf"]')).toHaveCount(1);
+});
 
 for (const failure of ['network error', 'HTTP 413', 'quota pre-consumption', 'empty SSE'] as const) {
   test(`retries a PDF with page images after ${failure}`, async ({ page }) => {

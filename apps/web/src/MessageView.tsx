@@ -107,6 +107,8 @@ export default function MessageView({ message, busy, debugMode, progress, canRet
         }}>{message.content}</ReactMarkdown></div>}
       {message.images?.map(image => <ImageCard key={image.id} image={image} />)}
       {debugMode && progress && <GenerationProgress progress={progress} />}
+      {!debugMode && (progress?.status.startsWith('PDF «') || progress?.status.startsWith('Подготовка PDF «')) &&
+        <p role="status">{progress.status}</p>}
       {message.error && <p className="error-notice message-error" role="alert">{debugMode ? message.error : 'Не удалось получить ответ.'}</p>}
       {message.interrupted && !progress && <p className="interrupted">Генерация остановлена</p>}
       {diagnostics && <div className="response-diagnostics">

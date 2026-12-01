@@ -51,6 +51,7 @@ interface Callbacks extends CompletionObservers {
 
 export const maxCompletionRetries = 5;
 const pdfFirstOutputTimeoutMs = 60_000;
+const pdfBatchThresholdBytes = 8 * 1024 * 1024;
 
 function waitForRetry(delay: number, signal: AbortSignal): Promise<void> {
   signal.throwIfAborted();
@@ -80,12 +81,28 @@ ${settings.webEnabled && !settings.searchKey ? 'Web search is not configured: te
 ${imageModel ? 'The user enabled image generation for THIS turn. Call image_generation exactly once. Preserve their request and visible text language; create a technical visual prompt with compatible positive and negative filters. Do not claim an image exists before success.' : 'Image generation is available only when the user enables the image button for a message. If asked to generate an image now, explain how to enable that button.'}`;
   const systemMessages: ApiMessage[] = [{ role: 'system', content: instructions }];
   if (settings.systemPrompt.trim()) systemMessages.push({ role: 'system', content: settings.systemPrompt.trim() });
-  let messages = await historyMessages(history);
   const attachments = history.flatMap(message => message.role === 'user' && !message.error ? message.attachments || [] : []);
-  const pdfAttachments = attachments.filter(isPdfAttachment);
-  const pdfOnly = attachments.length === pdfAttachments.length;
+  const pdfAttachments = [...new Map(attachments.filter(isPdfAttachment).map(attachment => [attachment.id, attachment])).values()];
+  const pdfOnly = attachments.every(isPdfAttachment);
+  let pdfFormat: 'file' | 'images' | 'text' | 'notes' = 'file';
+  async function collectPdfNotes() {
+    const { analyzePdf } = await import('./pdfAnalysis');
+    const lastUser = history.filter(message => message.role === 'user' && !message.error).at(-1);
+    const question = lastUser?.content.trim() || 'Кратко опиши содержимое всего документа.';
+    const notes = new Map<string, ApiContentPart[]>();
+    for (const attachment of pdfAttachments) {
+      callbacks.onStatus?.(`Подготовка PDF «${attachment.name}»`);
+      const note = await analyzePdf(attachment, question, settings, signal,
+        status => callbacks.onStatus?.(status), callbacks.onRequest);
+      notes.set(attachment.id, [note]);
+    }
+    pdfFormat = 'notes';
+    return historyMessages(history, attachment => notes.get(attachment.id));
+  }
+  let messages = pdfAttachments.reduce((bytes, attachment) => bytes + attachment.sizeBytes, 0) >= pdfBatchThresholdBytes
+    ? await collectPdfNotes()
+    : await historyMessages(history);
   const renderedPdfs = new Map<string, PdfInput>();
-  let pdfFormat: 'file' | 'images' | 'text' = 'file';
   let completionSettings = settings;
   const protocol: ApiMessage[] = [];
   let working: ApiMessage[] = [];
@@ -120,7 +137,7 @@ ${imageModel ? 'The user enabled image generation for THIS turn. Call image_gene
             /reasoning[_ ]effort|\bxhigh\b/i.test(error.message)) {
           retry();
           reasoningEffort = reasoningEffort === 'xhigh' ? 'high' : undefined;
-        } else if (pdfRequest && pdfFormat !== 'text' && !receivedModelOutput &&
+        } else if (pdfRequest && (pdfFormat === 'file' || pdfFormat === 'images') && !receivedModelOutput &&
             canRetryPdf(error, pdfOnly, pdfFormat === 'images')) {
           if (error instanceof EmptyCompletionError && completionSettings.stream) completionSettings = { ...settings, stream: false };
           if (pdfFormat === 'file') {

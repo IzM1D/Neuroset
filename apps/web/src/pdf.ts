@@ -10,10 +10,10 @@ export interface PdfInput {
   text?: ApiContentPart;
 }
 
-async function renderPage(page: PDFPageProxy, signal: AbortSignal): Promise<string> {
+async function renderPage(page: PDFPageProxy, signal: AbortSignal, maxSide: number): Promise<string> {
   signal.throwIfAborted();
   const { width, height } = page.getViewport({ scale: 1 });
-  const viewport = page.getViewport({ scale: Math.min(3, 1920 / Math.max(width, height)) });
+  const viewport = page.getViewport({ scale: Math.min(3, maxSide / Math.max(width, height)) });
   const canvas = document.createElement('canvas');
   canvas.width = Math.max(1, Math.ceil(viewport.width));
   canvas.height = Math.max(1, Math.ceil(viewport.height));
@@ -32,7 +32,14 @@ async function renderPage(page: PDFPageProxy, signal: AbortSignal): Promise<stri
   }
 }
 
-export async function readPdf(attachment: FileAttachment, signal: AbortSignal): Promise<PdfInput> {
+export interface PdfPage {
+  number: number;
+  total: number;
+  image: string;
+  text?: string;
+}
+
+export async function* readPdfPages(attachment: FileAttachment, signal: AbortSignal, maxSide = 1920): AsyncGenerator<PdfPage> {
   signal.throwIfAborted();
   const blob = await attachmentBlob(attachment);
   const data = await blob.arrayBuffer();
@@ -48,26 +55,19 @@ export async function readPdf(attachment: FileAttachment, signal: AbortSignal): 
   const stop = () => { void loading.destroy().catch(() => {}); };
   signal.addEventListener('abort', stop, { once: true });
 
-  const images: ApiContentPart[] = [];
-  const pagesWithText: string[] = [];
   try {
     const pdf = await loading.promise;
+    if (!pdf.numPages) throw new Error('В документе нет страниц.');
     for (let number = 1; number <= pdf.numPages; number++) {
       signal.throwIfAborted();
       const page = await pdf.getPage(number);
-      const url = await renderPage(page, signal);
-      images.push({ type: 'text', text: `PDF «${attachment.name}», страница ${number} из ${pdf.numPages}` },
-        { type: 'image_url', image_url: { url } });
+      const image = await renderPage(page, signal, maxSide);
       const content = await page.getTextContent().catch(() => undefined);
       const text = content?.items.map(item => 'str' in item ? item.str + (item.hasEOL ? '\n' : ' ') : '').join('').trim();
-      if (text) pagesWithText.push(`Страница ${number}\n${text}`);
+      signal.throwIfAborted();
+      yield { number, total: pdf.numPages, image, text };
       page.cleanup();
     }
-    signal.throwIfAborted();
-    if (!images.length) throw new Error('В документе нет страниц.');
-    return { images, ...(pagesWithText.length === pdf.numPages ? {
-      text: { type: 'text', text: `Текст PDF «${attachment.name}». Изображения страниц недоступны.\n\n${pagesWithText.join('\n\n')}` },
-    } : {}) };
   } catch (error) {
     signal.throwIfAborted();
     throw new Error(`Не удалось прочитать PDF «${attachment.name}» в браузере. ${error instanceof Error ? error.message : ''}`.trim());
@@ -75,4 +75,19 @@ export async function readPdf(attachment: FileAttachment, signal: AbortSignal): 
     signal.removeEventListener('abort', stop);
     if (!signal.aborted) await loading.destroy().catch(() => {});
   }
+}
+
+export async function readPdf(attachment: FileAttachment, signal: AbortSignal): Promise<PdfInput> {
+  const images: ApiContentPart[] = [];
+  const pagesWithText: string[] = [];
+  let total = 0;
+  for await (const page of readPdfPages(attachment, signal)) {
+    total = page.total;
+    images.push({ type: 'text', text: `PDF «${attachment.name}», страница ${page.number} из ${total}` },
+      { type: 'image_url', image_url: { url: page.image } });
+    if (page.text) pagesWithText.push(`Страница ${page.number}\n${page.text}`);
+  }
+  return { images, ...(pagesWithText.length === total ? {
+    text: { type: 'text', text: `Текст PDF «${attachment.name}». Изображения страниц недоступны.\n\n${pagesWithText.join('\n\n')}` },
+  } : {}) };
 }
