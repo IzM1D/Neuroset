@@ -394,15 +394,18 @@ const textPdf = pdfWithObjects([
   pdfStream('BT /F1 12 Tf 10 100 Td (The document total is 42.) Tj ET\n'),
 ]);
 
-test('large PDFs send every page in separate requests before answering', async ({ page }) => {
-  await configure(page, true);
-  const pageCount = 17;
-  const pdf = pdfWithObjects([
+function largePdf(pageCount: number): Buffer {
+  return pdfWithObjects([
     '<< /Type /Catalog /Pages 2 0 R >>',
     `<< /Type /Pages /Count ${pageCount} /Kids [${Array.from({ length: pageCount }, (_, index) => `${index + 4} 0 R`).join(' ')}] >>`,
     pdfStream('0 0 1 rg 25 25 50 50 re f\n'),
     ...Array.from({ length: pageCount }, () => '<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Resources << >> /Contents 3 0 R >>'),
   ], ('%' + ' '.repeat(1022) + '\n').repeat(8192));
+}
+
+test('large PDFs send every page in separate requests before answering', async ({ page }) => {
+  await configure(page, true);
+  const pageCount = 17;
   const processed: number[] = [];
   let batches = 0;
   await page.route('https://api.example.test/v1/chat/completions', async route => {
@@ -425,11 +428,42 @@ test('large PDFs send every page in separate requests before answering', async (
     expect(batches).toBe(3);
     return respond('В документе 17 страниц.');
   });
-  await page.getByLabel('Загрузить файлы').setInputFiles({ name: 'book.pdf', mimeType: 'application/pdf', buffer: pdf });
+  await page.getByLabel('Загрузить файлы').setInputFiles({ name: 'book.pdf', mimeType: 'application/pdf', buffer: largePdf(pageCount) });
   await expect(page.locator('.composer a[download="book.pdf"]')).toHaveCount(1);
   await page.getByRole('button', { name: 'Отправить сообщение' }).click();
   await expect(page.locator('.message-assistant .markdown')).toHaveText('В документе 17 страниц.', { timeout: 20_000 });
   await expect(page.locator('.message-user a[download="book.pdf"]')).toHaveCount(1);
+});
+
+test('a stalled PDF batch has a 30 second deadline and is only split once', async ({ page }) => {
+  await page.clock.install();
+  await page.addInitScript(() => {
+    const nativeTimeout = AbortSignal.timeout;
+    AbortSignal.timeout = milliseconds => {
+      if (milliseconds !== 30_000) return nativeTimeout(milliseconds);
+      const controller = new AbortController();
+      setTimeout(() => controller.abort(new DOMException('Timed out', 'TimeoutError')), milliseconds);
+      return controller.signal;
+    };
+    const nativeFetch = window.fetch;
+    window.fetch = (input, options) => {
+      if (input !== 'https://api.example.test/v1/chat/completions') return nativeFetch(input, options);
+      return new Promise((_, reject) => {
+        const signal = options?.signal;
+        if (signal?.aborted) reject(signal.reason);
+        else signal?.addEventListener('abort', () => reject(signal.reason), { once: true });
+      });
+    };
+  });
+  await configure(page, true);
+  await page.getByLabel('Загрузить файлы').setInputFiles({ name: 'book.pdf', mimeType: 'application/pdf', buffer: largePdf(8) });
+  await page.getByRole('button', { name: 'Отправить сообщение' }).click();
+  await expect(page.locator('.thinking')).toContainText('изображений 8');
+  await page.clock.fastForward(30_000);
+  await expect(page.locator('.thinking')).toContainText('изображений 4');
+  await page.clock.fastForward(30_000);
+  await expect(page.locator('.message-error')).toContainText('страницы 1–4. API не ответил за 30 секунд.');
+  await expect(page.getByText('Отправленные запросы (2)')).toBeVisible();
 });
 
 for (const failure of ['network error', 'HTTP 413', 'quota pre-consumption', 'empty SSE'] as const) {
